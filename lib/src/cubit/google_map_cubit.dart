@@ -64,6 +64,8 @@ class GoogleMapCubit extends Cubit<GoogleMapState> {
   @override
   Future<void> close() async {
     await _positionStream?.cancel();
+    _socketService?.clearSocket();
+    _socketService = null;
     return super.close();
   }
 
@@ -201,18 +203,22 @@ class GoogleMapCubit extends Cubit<GoogleMapState> {
     }
   }
 
-  late SocketService socketService = SocketService();
+  SocketService? _socketService;
+  bool isFromDriverToUser = true;
 
   Future<void> initializeDataAndSocket(
       {bool isSec = false, required String tripId}) async {
     try {
       _hasEmittedDestinationReached = false;
-      SocketService socketService = SocketService()..initializeSocket();
-      socketService.sendMessage('joinTripRoom', {
+      _socketService?.clearSocket();
+      final activeSocket = SocketService()..initializeSocket();
+      _socketService = activeSocket;
+      activeSocket.sendMessage('joinTripRoom', {
         'tripId': tripId,
       });
-      socketService.onMessage('locationUpdate', (locationData) async {
-        if (locationData != null) {}
+      activeSocket.onMessage('locationUpdate', (locationData) async {
+        if (isClosed) return;
+        if (locationData == null) return;
         if (locationData['latitude'] == null ||
             locationData['longitude'] == null) {
           return;
@@ -232,12 +238,11 @@ class GoogleMapCubit extends Cubit<GoogleMapState> {
         }
 
         if (_hasEmittedDestinationReached) return;
-        if (destination != null &&
+        if (!isFromDriverToUser &&
+            destination != null &&
             locationService.isAtDestination(newLocation, destination!,
                 toleranceMeters: 15)) {
-          if (isSec) {
-            _hasEmittedDestinationReached = isSec;
-          }
+          _hasEmittedDestinationReached = true;
 
           safeEmit(DestinationReachedState(
             isecRoute: isSecondRoute,
@@ -292,6 +297,10 @@ class GoogleMapCubit extends Cubit<GoogleMapState> {
     bool isFromDriverToUser = false,
     bool isUser = false,
   }) async {
+    this.isFromDriverToUser = isFromDriverToUser;
+    if (!isFromDriverToUser) {
+      _hasEmittedDestinationReached = false;
+    }
     final latlonWaypoints =
         waypoints.map((e) => LatLng(e.latitude, e.longitude)).toList();
     final result = await googleMapRepoImpl.getDirections(
