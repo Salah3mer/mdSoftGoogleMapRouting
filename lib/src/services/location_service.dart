@@ -1,25 +1,33 @@
-import 'dart:async';
+﻿import 'dart:async';
 import 'package:flutter/foundation.dart';
-import 'package:flutter/material.dart';
-import 'package:google_maps_flutter/google_maps_flutter.dart';
 import 'package:location/location.dart';
+import 'package:google_maps_flutter/google_maps_flutter.dart';
 import 'package:flutter/services.dart';
 import 'dart:math';
 
 class LocationService {
-  Location location = Location();
-  bool _isBackgroundModeEnabled = false;
+  final Location _location = Location();
   StreamSubscription<LocationData>? _locationSubscription;
+
+  Future<void> _configureSettings({required bool highAccuracy}) async {
+    await _location.changeSettings(
+      accuracy: highAccuracy ? LocationAccuracy.high : LocationAccuracy.low,
+      distanceFilter: highAccuracy ? 2 : 100000,
+      interval: highAccuracy ? 1000 : 3600000,
+    );
+  }
 
   Future<void> checkAndRequestLocationService() async {
     try {
-      bool isServiceEnabled = await location.serviceEnabled();
+      bool isServiceEnabled = await _location.serviceEnabled();
       if (!isServiceEnabled) {
-        isServiceEnabled = await location.requestService();
+        isServiceEnabled = await _location.requestService();
         if (!isServiceEnabled) {
           throw LocationServiceException();
         }
       }
+    } on LocationServiceException {
+      rethrow;
     } on PlatformException catch (e) {
       debugPrint("Location service check failed: ${e.message}");
       throw LocationServiceException();
@@ -29,22 +37,19 @@ class LocationService {
   Future<void> checkAndRequestLocationPermission() async {
     try {
       if (kIsWeb) return;
-      var permissionStatus = await location.hasPermission();
-      if (permissionStatus == PermissionStatus.deniedForever) {
+      var permission = await _location.hasPermission();
+      if (permission == PermissionStatus.deniedForever) {
         throw LocationPermissionException();
       }
-      if (permissionStatus == PermissionStatus.denied) {
-        permissionStatus = await location.requestPermission();
-        if (permissionStatus != PermissionStatus.granted) {
-          throw LocationPermissionException();
-        }
+      if (permission == PermissionStatus.denied) {
+        permission = await _location.requestPermission();
       }
-      if (await location.isBackgroundModeEnabled() &&
-          !_isBackgroundModeEnabled &&
-          !kIsWeb) {
-        await location.enableBackgroundMode(enable: true);
-        _isBackgroundModeEnabled = true;
+      if (permission != PermissionStatus.granted &&
+          permission != PermissionStatus.grantedLimited) {
+        throw LocationPermissionException();
       }
+    } on LocationPermissionException {
+      rethrow;
     } on PlatformException catch (e) {
       debugPrint("Permission check failed: ${e.message}");
       throw LocationPermissionException();
@@ -55,13 +60,9 @@ class LocationService {
     try {
       await checkAndRequestLocationService();
       await checkAndRequestLocationPermission();
-      _locationSubscription?.cancel();
-      _locationSubscription = location.onLocationChanged.listen(onData);
-      await location.changeSettings(
-        accuracy: LocationAccuracy.high,
-        distanceFilter: 2.0,
-        interval: 1000,
-      );
+      await _configureSettings(highAccuracy: true);
+      await _locationSubscription?.cancel();
+      _locationSubscription = _location.onLocationChanged.listen(onData);
     } on PlatformException catch (e) {
       debugPrint("Real-time location failed: ${e.message}");
       rethrow;
@@ -72,7 +73,8 @@ class LocationService {
     try {
       await checkAndRequestLocationService();
       await checkAndRequestLocationPermission();
-      return await location.getLocation();
+      await _configureSettings(highAccuracy: true);
+      return await _location.getLocation();
     } on PlatformException catch (e) {
       debugPrint("Get location failed: ${e.message}");
       rethrow;
@@ -82,11 +84,6 @@ class LocationService {
   void stopTracking() {
     _locationSubscription?.cancel();
     _locationSubscription = null;
-    location.onLocationChanged.drain();
-    location.changeSettings(
-      accuracy: LocationAccuracy.low,
-      distanceFilter: double.infinity,
-    );
   }
 
   Future<StreamSubscription<LocationData>?> getLocationStream(
@@ -94,13 +91,10 @@ class LocationService {
     try {
       await checkAndRequestLocationService();
       await checkAndRequestLocationPermission();
-      final subscription = location.onLocationChanged.listen(onData);
-      await location.changeSettings(
-        accuracy: LocationAccuracy.high,
-        distanceFilter: 2.0,
-        interval: 1000,
-      );
-      return subscription;
+      await _configureSettings(highAccuracy: true);
+      await _locationSubscription?.cancel();
+      _locationSubscription = _location.onLocationChanged.listen(onData);
+      return _locationSubscription;
     } on PlatformException catch (e) {
       debugPrint("Get location stream failed: ${e.message}");
       rethrow;
@@ -169,9 +163,5 @@ class LocationService {
 class LocationServiceException implements Exception {}
 
 class LocationPermissionException implements Exception {}
-
-double degreesToRadians(double degrees) {
-  return degrees * pi / 180;
-}
 
 enum DistanceUnit { meters, kilometers, miles }

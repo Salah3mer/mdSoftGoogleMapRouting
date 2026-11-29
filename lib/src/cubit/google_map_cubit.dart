@@ -21,8 +21,8 @@ import 'package:mdsoft_google_map_routing/src/utils/extension.dart';
 import 'package:mdsoft_google_map_routing/src/services/line_service.dart';
 import 'package:mdsoft_google_map_routing/src/services/polyline_decoder.dart';
 
-import 'package:google_maps_flutter/google_maps_flutter.dart';
 import 'package:location/location.dart';
+import 'package:google_maps_flutter/google_maps_flutter.dart';
 import 'package:mdsoft_google_map_routing/src/utils/socket_service.dart';
 part 'google_map_state.dart';
 
@@ -55,8 +55,17 @@ class GoogleMapCubit extends Cubit<GoogleMapState> {
   }
 
   @override
+  void emit(GoogleMapState state) {
+    if (!isClosed) {
+      super.emit(state);
+    }
+  }
+
+  @override
   Future<void> close() async {
     await _positionStream?.cancel();
+    _socketService?.clearSocket();
+    _socketService = null;
     return super.close();
   }
 
@@ -68,17 +77,25 @@ class GoogleMapCubit extends Cubit<GoogleMapState> {
         currentLocation = LatLng(carPosition!.latitude, carPosition.longitude);
         carLocation = currentLocation;
       } else {
-        LocationData locationData = await locationService.getLocation();
-        currentLocation =
-            LatLng(locationData.latitude!, locationData.longitude!);
+        final position = await locationService.getLocation();
+        currentLocation = LatLng(position.latitude, position.longitude);
       }
       var myCameraPosition = CameraPosition(target: currentLocation, zoom: 17);
-      googleMapController?.animateCamera(
-        CameraUpdate.newCameraPosition(
-          myCameraPosition,
-        ),
-      );
-
+      // Check if cubit is closed before animating camera
+      if (!isClosed) {
+        try {
+          await googleMapController?.animateCamera(
+            CameraUpdate.newCameraPosition(
+              myCameraPosition,
+            ),
+          );
+        } catch (e) {
+          debugPrint('Camera animation failed: $e');
+        }
+      } else {
+        emit(GetLocationErrorState(errorMessage: 'Cubit is closed.'));
+        return;
+      }
       updateCarMarker(isUser: isUser);
 
       emit(GetLocationSuccessState());
@@ -111,24 +128,20 @@ class GoogleMapCubit extends Cubit<GoogleMapState> {
       _hasEmittedDestinationReached = false;
 
       _positionStream = await locationService.getLocationStream(
-        (locationData) {
-          if (locationData.latitude == null || locationData.longitude == null) {
-            return;
-          }
-
+        (position) {
           if (DateTime.now().difference(lastUpdate).inMilliseconds < 500) {
             return;
           }
-          LatLng newLocation =
-              LatLng(locationData.latitude!, locationData.longitude!);
+          LatLng newLocation = LatLng(position.latitude, position.longitude);
           debugPrint('newLocation: $newLocation');
 
-          final newBearing = locationData.heading ??
-              CamiraService.getBearing(currentLocation, newLocation);
+          final rawSpeed = position.speed ?? 0.0; final speed = rawSpeed < 0 ? 0.0 : rawSpeed;
+          final newBearing = speed > 0.5
+              ? (position.heading ?? 0.0)
+              : CamiraService.getBearing(currentLocation, newLocation);
           final bearing =
               CamiraService.smoothBearing(oldBearing, newBearing, 0.2);
-          final tilt = CamiraService.getTilt(locationData.speed ?? 0.0)
-              .clamp(20.0, 45.0);
+          final tilt = CamiraService.getTilt(speed).clamp(20.0, 45.0);
           final double smoothtilt =
               CamiraService.smoothTilt(oldTilt, tilt, 0.2);
           if (_hasEmittedDestinationReached) return;
@@ -153,17 +166,20 @@ class GoogleMapCubit extends Cubit<GoogleMapState> {
           updateRoute(newLocation);
           updateCarMarker();
 
-          googleMapController?.animateCamera(
-            CameraUpdate.newCameraPosition(
-              CameraPosition(
-                target: newLocation,
-                zoom:
-                    CamiraService.calculateZoom(speed: locationData.speed ?? 0),
-                bearing: bearing,
-                tilt: smoothtilt,
+          try {
+            googleMapController?.animateCamera(
+              CameraUpdate.newCameraPosition(
+                CameraPosition(
+                  target: newLocation,
+                  zoom: CamiraService.calculateZoom(speed: speed),
+                  bearing: bearing,
+                  tilt: smoothtilt,
+                ),
               ),
-            ),
-          );
+            );
+          } catch (e) {
+            debugPrint('Camera animation failed: $e');
+          }
           lastUpdate = DateTime.now();
           FlutterBackgroundService().invoke(
             'updateLocation',
@@ -187,33 +203,46 @@ class GoogleMapCubit extends Cubit<GoogleMapState> {
     }
   }
 
-  late SocketService socketService = SocketService();
+  SocketService? _socketService;
+  bool isFromDriverToUser = true;
 
   Future<void> initializeDataAndSocket(
       {bool isSec = false, required String tripId}) async {
     try {
       _hasEmittedDestinationReached = false;
-      SocketService socketService = SocketService()..initializeSocket();
-      socketService.sendMessage('joinTripRoom', {
+      _socketService?.clearSocket();
+      final activeSocket = SocketService()..initializeSocket();
+      _socketService = activeSocket;
+      activeSocket.sendMessage('joinTripRoom', {
         'tripId': tripId,
       });
-      socketService.onMessage('locationUpdate', (locationData) async {
-        if (locationData != null) {}
+      activeSocket.onMessage('locationUpdate', (locationData) async {
+        if (isClosed) return;
+        if (locationData == null) return;
         if (locationData['latitude'] == null ||
             locationData['longitude'] == null) {
           return;
         }
-        LatLng newLocation =
-            LatLng(locationData['latitude']!, locationData['longitude']!);
+        LatLng newLocation = LatLng(
+          double.parse(locationData['latitude'].toString()),
+          double.parse(locationData['longitude'].toString()),
+        );
         debugPrint('newLocation: $newLocation');
 
+        if (carLocation != null &&
+            (carLocation!.latitude != newLocation.latitude ||
+                carLocation!.longitude != newLocation.longitude)) {
+          final newBearing =
+              CamiraService.getBearing(carLocation!, newLocation);
+          oldBearing = CamiraService.smoothBearing(oldBearing, newBearing, .2);
+        }
+
         if (_hasEmittedDestinationReached) return;
-        if (destination != null &&
+        if (!isFromDriverToUser &&
+            destination != null &&
             locationService.isAtDestination(newLocation, destination!,
                 toleranceMeters: 15)) {
-          if (isSec) {
-            _hasEmittedDestinationReached = isSec;
-          }
+          _hasEmittedDestinationReached = true;
 
           safeEmit(DestinationReachedState(
             isecRoute: isSecondRoute,
@@ -224,16 +253,20 @@ class GoogleMapCubit extends Cubit<GoogleMapState> {
         carLocation = newLocation;
         updateCarMarker(isUser: true);
 
-        googleMapController?.animateCamera(
-          CameraUpdate.newCameraPosition(
-            CameraPosition(
-              target: newLocation,
-              zoom: 17,
-              bearing: 0,
-              tilt: 0,
+        try {
+          googleMapController?.animateCamera(
+            CameraUpdate.newCameraPosition(
+              CameraPosition(
+                target: newLocation,
+                zoom: 17,
+                bearing: 0,
+                tilt: 0,
+              ),
             ),
-          ),
-        );
+          );
+        } catch (e) {
+          debugPrint('Camera animation failed: $e');
+        }
         lastUpdate = DateTime.now();
         safeEmit(GetMyStreemLocationSuccessState());
       });
@@ -249,7 +282,8 @@ class GoogleMapCubit extends Cubit<GoogleMapState> {
       {required String mapStyle, Color? primaryColor}) async {
     mapStyleString = await rootBundle.loadString(mapStyle);
     this.primaryColor = primaryColor ?? this.primaryColor;
-    googleMapController!.setMapStyle(mapStyleString);
+    // ignore: deprecated_member_use
+    googleMapController?.setMapStyle(mapStyleString);
     emit(GetMapStyleSuccessState());
   }
 
@@ -263,6 +297,10 @@ class GoogleMapCubit extends Cubit<GoogleMapState> {
     bool isFromDriverToUser = false,
     bool isUser = false,
   }) async {
+    this.isFromDriverToUser = isFromDriverToUser;
+    if (!isFromDriverToUser) {
+      _hasEmittedDestinationReached = false;
+    }
     final latlonWaypoints =
         waypoints.map((e) => LatLng(e.latitude, e.longitude)).toList();
     final result = await googleMapRepoImpl.getDirections(
@@ -348,16 +386,16 @@ class GoogleMapCubit extends Cubit<GoogleMapState> {
     if (routeModel == null || routeModel!.coordinates.isEmpty || isClosed)
       return;
     final fullRoute = routeModel!.coordinates;
-    // 1. إيجاد أقرب قطعة
+    // 1. Ã˜Â¥Ã™Å Ã˜Â¬Ã˜Â§Ã˜Â¯ Ã˜Â£Ã™â€šÃ˜Â±Ã˜Â¨ Ã™â€šÃ˜Â·Ã˜Â¹Ã˜Â©
     final closestIndex =
         lineService.findClosestSegmentIndex(fullRoute, currentPosition);
-    // 2. حساب النقطة الأقرب على القطعة
+    // 2. Ã˜Â­Ã˜Â³Ã˜Â§Ã˜Â¨ Ã˜Â§Ã™â€žÃ™â€ Ã™â€šÃ˜Â·Ã˜Â© Ã˜Â§Ã™â€žÃ˜Â£Ã™â€šÃ˜Â±Ã˜Â¨ Ã˜Â¹Ã™â€žÃ™â€° Ã˜Â§Ã™â€žÃ™â€šÃ˜Â·Ã˜Â¹Ã˜Â©
     final closestPoint = lineService.getClosestPointOnSegment(
       currentPosition,
       fullRoute[closestIndex],
       fullRoute[closestIndex + 1],
     );
-    // 3. تقسيم المسار
+    // 3. Ã˜ÂªÃ™â€šÃ˜Â³Ã™Å Ã™â€¦ Ã˜Â§Ã™â€žÃ™â€¦Ã˜Â³Ã˜Â§Ã˜Â±
     final completedRoute = [
       ...fullRoute.sublist(0, closestIndex + 1),
       closestPoint,
@@ -366,9 +404,9 @@ class GoogleMapCubit extends Cubit<GoogleMapState> {
       closestPoint,
       ...fullRoute.sublist(closestIndex + 1),
     ];
-    // 4. تحديث الخطوط
+    // 4. Ã˜ÂªÃ˜Â­Ã˜Â¯Ã™Å Ã˜Â« Ã˜Â§Ã™â€žÃ˜Â®Ã˜Â·Ã™Ë†Ã˜Â·
     polyLines.clear();
-    // الخط المكتمل
+    // Ã˜Â§Ã™â€žÃ˜Â®Ã˜Â· Ã˜Â§Ã™â€žÃ™â€¦Ã™Æ’Ã˜ÂªÃ™â€¦Ã™â€ž
     polyLines.add(
       Polyline(
         width: 5,
@@ -376,13 +414,13 @@ class GoogleMapCubit extends Cubit<GoogleMapState> {
         startCap: Cap.roundCap,
         jointType: JointType.round,
         points: completedRoute,
-        color: primaryColor.withOpacity(.32),
+        color: primaryColor.withValues(alpha: .32),
         patterns: [PatternItem.dash(15), PatternItem.gap(15)],
         polylineId: const PolylineId('completedRoute'),
       ),
     );
 
-    // الخط المتبقي
+    // Ã˜Â§Ã™â€žÃ˜Â®Ã˜Â· Ã˜Â§Ã™â€žÃ™â€¦Ã˜ÂªÃ˜Â¨Ã™â€šÃ™Å 
     polyLines.add(
       Polyline(
         width: 5,
@@ -464,13 +502,7 @@ class GoogleMapCubit extends Cubit<GoogleMapState> {
         markerId: const MarkerId('car'),
         position: isUser ? carLocation ?? const LatLng(0, 0) : currentLocation,
         icon: await AppImages.car.toBitmapDescriptor(devicePixelRatio: 2.5),
-        rotation: CamiraService.smoothBearing(
-          oldBearing,
-          carLocation != null
-              ? CamiraService.getBearing(currentLocation, carLocation!)
-              : 0,
-          0.1,
-        ),
+        rotation: oldBearing,
       ),
     );
 
@@ -478,19 +510,13 @@ class GoogleMapCubit extends Cubit<GoogleMapState> {
   }
 
   //? updateCarMarker
-  Future<void> updateCarMarker({isUser = false}) async {
+  Future<void> updateCarMarker({bool isUser = false}) async {
     markers.removeWhere((marker) => marker.markerId.value == 'car');
     markers.add(
       Marker(
         markerId: const MarkerId('car'),
         position: isUser ? carLocation ?? const LatLng(0, 0) : currentLocation,
-        rotation: CamiraService.smoothBearing(
-          oldBearing,
-          carLocation != null
-              ? CamiraService.getBearing(currentLocation, carLocation!)
-              : 0,
-          isUser ? .2 : 2,
-        ),
+        rotation: oldBearing,
         icon: await AppImages.car.toBitmapDescriptor(devicePixelRatio: 2.5),
       ),
     );
@@ -517,12 +543,16 @@ class GoogleMapCubit extends Cubit<GoogleMapState> {
       northeast: LatLng(northEastlat, northEastLng),
     );
 
-    googleMapController!.animateCamera(
-      CameraUpdate.newLatLngBounds(
-        bounds,
-        40,
-      ),
-    );
+    try {
+      googleMapController?.animateCamera(
+        CameraUpdate.newLatLngBounds(
+          bounds,
+          40,
+        ),
+      );
+    } catch (e) {
+      debugPrint('Camera animation failed: $e');
+    }
     emit(GetBoundsSuccessState());
   }
 }

@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter_background_service/flutter_background_service.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
@@ -8,7 +9,6 @@ import 'package:mdsoft_google_map_routing/src/services/location_service.dart';
 import 'package:mdsoft_google_map_routing/src/services/toastification_widget.dart';
 import 'package:google_maps_flutter/google_maps_flutter.dart';
 import 'package:mdsoft_google_map_routing/src/utils/constants.dart';
-import 'package:mdsoft_google_map_routing/src/utils/socket_service.dart';
 import 'package:toastification/toastification.dart';
 export 'src/cubit/google_map_cubit.dart';
 export 'src/repositories/google_map_repo_impl.dart';
@@ -160,6 +160,8 @@ class GoogleMapWidget extends StatefulWidget {
 
 class _GoogleMapWidgetState extends State<GoogleMapWidget>
     with WidgetsBindingObserver {
+  StreamSubscription<TripStatus>? _tripStatusSub;
+
   @override
   void initState() {
     super.initState();
@@ -167,18 +169,22 @@ class _GoogleMapWidgetState extends State<GoogleMapWidget>
         "GoogleMapWidget initState called with tripId: ${widget.tripId}, driverId: ${widget.driverId} isUser: ${widget.isUser} isViewTrip: ${widget.isViewTrip} carPosition: ${widget.carPosition.googleLatLng} startLocation: ${widget.startLocation.googleLatLng} endLocation: ${widget.endLocation.googleLatLng} waypoints: ${widget.waypoints.map((e) => e.googleLatLng).toList()} pointsName: ${widget.pointsName} mapStyle: ${widget.mapStyle} ");
     WidgetsBinding.instance.addObserver(this);
     WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
       if (widget.isUser) {
         {
-          GoogleMapConfig.tripStatusListener.listen((status) {
+          _tripStatusSub = GoogleMapConfig.tripStatusListener.listen((status) {
+            if (!mounted || widget.cubit.isClosed) return;
             debugPrint("Trip Status: $status");
             switch (status) {
               case TripStatus.driverArrived:
                 {
                   var cubit = widget.cubit;
+                  final origin =
+                      cubit.carLocation ?? widget.carPosition.googleLatLng;
                   cubit.polyLines.clear();
                   cubit.markers.clear();
                   cubit.getDirectionsRoute(
-                    origin: cubit.carLocation!,
+                    origin: origin,
                     destinationLocation: widget.endLocation.googleLatLng,
                     waypoints: widget.waypoints,
                     pointsName: widget.pointsName,
@@ -209,6 +215,7 @@ class _GoogleMapWidgetState extends State<GoogleMapWidget>
 
   @override
   void dispose() {
+    _tripStatusSub?.cancel();
     if (!widget.isUser) {
       _stopTracking();
     }
